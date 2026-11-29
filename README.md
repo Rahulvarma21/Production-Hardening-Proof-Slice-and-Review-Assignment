@@ -1,57 +1,81 @@
-# Starter — Circuit Breaker Proof Slice (PromptPilot)
+# Circuit Breaker Proof Slice — PromptPilot
 
-This is the starter repository for **Option B (provided scenario)** of the assignment.
 
-Repository: `https://github.com/kalviumcommunity/Production-Hardening-Proof-Slice-and-Review-Assignment` (public, owned by
-`kalviumcommunity`). Fork it, implement the breaker, and open a pull request back to your fork.
+## Risk addressed
 
-> The control here is a **circuit breaker**, covered earlier in this module. You are applying a
-> concept you have already learned, not a new one.
 
-## Scenario
+PromptPilot drafts support replies by calling an external model provider. When the provider is slow or failing, every incoming request still attempts the upstream call, causing doomed calls to pile up, exhausting resources, and spreading the failure across the service.
 
-PromptPilot drafts support replies by calling an external model provider. When the provider is slow
-or failing, every request still tries it, so doomed calls pile up and the failure spreads. You will
-add a **circuit breaker** so sustained failures short-circuit fast to a safe fallback, then recover
-through a probe.
 
-## Your task
+## Chosen control
 
-Implement the circuit breaker in [`src/circuitBreaker.js`](./src/circuitBreaker.js). The file has a
-skeleton and a `TODO`. The behaviour is fully specified by the supplied tests.
 
-Prerequisite: Node.js 18 or newer (the tests use Node's built-in test runner). Then run:
+A **circuit breaker** (`src/circuitBreaker.js`) wrapping the model provider call in `src/replyService.js`:
+
+
+- Starts in `CLOSED` state, counting `calls` and `failures`.
+- Trips to `OPEN` when `failures / calls >= failureThreshold` and `calls >= minimumRequests`.
+- While `OPEN` and within `openMillis`, short-circuits immediately by throwing `CircuitOpenError` without calling the provider, allowing `replyService` to return the safe fallback (`"Your ticket is queued for a human agent."`).
+- After `openMillis` elapses (using the injected `now()` clock), transitions to `HALF_OPEN` and allows a probe call: a successful probe resets counts and transitions to `CLOSED`; a failed probe re-opens the circuit.
+
+
+## How to run / test
+
+
+Prerequisite: Node.js 18 or newer.
+
 
 ```bash
 node --test
 ```
 
-Make **all tests pass**. Do **not** modify the tests. The reply path in `src/replyService.js` is
-already wired to your breaker.
 
-The breaker must:
+## Evidence
 
-- start `CLOSED` and count calls and failures;
-- move to `OPEN` when `failures / calls >= failureThreshold` **and** `calls >= minimumRequests`;
-- while `OPEN` and within `openMillis`, short-circuit (throw `CircuitOpenError` without calling the
-  dependency) and increment `metrics.short_circuited_total`;
-- after `openMillis` elapses (using the injected `now()`), allow one `HALF_OPEN` probe — success
-  closes it and resets counts, failure re-opens it;
-- increment `metrics.breaker_open_total` on every trip and call `onStateChange(state)` on every
-  transition.
 
-## What to submit
+Running `node --test` executes all 8 tests across `test/circuitBreaker.test.js` and `test/replyService.test.js`:
 
-Open a pull request on a branch named `production-hardening-slice`, and in your README include these
-labelled sections:
 
-1. **Risk addressed**
-2. **Chosen control**
-3. **How to run / test**
-4. **Evidence** (a reviewer can confirm it works without reading all your code)
-5. **Observability note** (which metric moves and which state changes are logged)
-6. **Trade-off**
-7. **Remaining risk**
-8. **How this production control protects my Modules 1–3 design**
+```text
+✔ stays closed below the minimum request volume
+✔ opens once failures cross the threshold with enough volume
+✔ short-circuits without calling the dependency while open
+✔ probes after the open window and closes on a successful probe
+✔ a failed probe re-opens the circuit
+✔ reports state changes for observability
+✔ returns a model draft while the provider is healthy
+✔ degrades to a safe fallback once the circuit opens
+ℹ tests 8
+ℹ pass 8
+ℹ fail 0
+```
 
-Submit the pull-request URL.
+
+## Observability note
+
+
+- **Metrics**:
+ - `metrics.breaker_open_total` increments on every transition to `OPEN`.
+ - `metrics.short_circuited_total` increments on every call rejected while `OPEN`.
+ - `metrics.success_total` and `metrics.failure_total` track upstream call outcomes.
+- **State changes**: `options.onStateChange(state)` is invoked on every state transition (`OPEN`, `HALF_OPEN`, `CLOSED`).
+
+
+## Trade-off
+
+
+Failing fast with a fallback (`"Your ticket is queued for a human agent."`) trades automated draft generation during an outage for system stability and predictable latency. Additionally, using a simple cumulative counter rather than a sliding time window means a low-volume steady trickle of failures could eventually trip the breaker if not reset.
+
+
+## Remaining risk
+
+
+- **Slow/hanging calls**: This breaker counts rejected/thrown errors; without an accompanying request timeout, a hung provider call can still tie up a worker before failing.
+- **Concurrent `HALF_OPEN` probes**: Under high concurrency right as `openMillis` expires, multiple in-flight requests could enter `HALF_OPEN` before the first probe resolves.
+- **Single-instance state**: Breaker state is in-memory per process, so each instance trips and recovers independently.
+
+
+## How this production control protects my Modules 1–3 design
+
+
+In Modules 1–3, the PromptPilot support workflow relies on an external LLM provider on the critical path of ticket handling. Adding this circuit breaker isolates the core ticketing and fallback path from upstream model provider outages, ensuring that degraded external dependencies result in graceful degradation (queuing for a human agent) rather than cascading timeouts or service unavailability.
